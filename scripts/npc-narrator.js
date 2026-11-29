@@ -16,6 +16,7 @@ import {
   NARRATOR_CHAT_PORTRAIT,
   NARRATOR_PORTRAIT_UPLOAD_DIR,
   actorPortraitTokenUpdate,
+  applyJournalExport,
   isFilePickerDirectoryExistsError,
   portraitFileExtension,
   portraitUploadDirSegments,
@@ -186,6 +187,10 @@ async function startHub() {
 
   hubConnection.on("campaignText", (payload) => {
     void handleCampaignText(payload);
+  });
+
+  hubConnection.on("campaignJournalExport", (payload) => {
+    void handleCampaignJournalExport(payload);
   });
 
   hubConnection.on("forceDisconnect", () => {
@@ -708,6 +713,19 @@ async function postTurnRepliesToChat(data, visibility, foundryUserId, requestId)
       npcId,
       npcName,
     });
+  }
+}
+
+/** Session recap export from the Narrator → upsert a Foundry JournalEntry (activeGM only). */
+async function handleCampaignJournalExport(payload) {
+  try {
+    await applyJournalExport(payload, {
+      journals: game.journal?.contents ?? [],
+      JournalEntryClass: JournalEntry,
+      isActiveGm: shouldOwnFoundryHub(game.user, game.users?.activeGM),
+    });
+  } catch (err) {
+    console.warn(`${MODULE_ID} journal export failed`, err);
   }
 }
 

@@ -341,3 +341,161 @@ export function isFilePickerDirectoryExistsError(err) {
   return false;
 }
 
+
+// ---------------------------------------------------------------------------
+// Session recap → Foundry JournalEntry export (`campaignJournalExport` hub event)
+// ---------------------------------------------------------------------------
+
+export const JOURNAL_FLAG_SCOPE = "npc-narrator";
+/** Foundry CONST.DOCUMENT_OWNERSHIP_LEVELS.NONE / OBSERVER */
+export const JOURNAL_OWNERSHIP_NONE = 0;
+export const JOURNAL_OWNERSHIP_OBSERVER = 2;
+/** Foundry CONST.JOURNAL_ENTRY_PAGE_FORMATS.HTML */
+export const JOURNAL_PAGE_FORMAT_HTML = 1;
+export const JOURNAL_AUDIENCES = Object.freeze(["player", "gm"]);
+export const JOURNAL_PAGE_NAME = "Recap";
+const JOURNAL_MAX_HTML_LENGTH = 500_000;
+
+/**
+ * Validate and normalize a `campaignJournalExport` payload. Returns null for bad payloads.
+ * Plain text (no tags) is converted to escaped `<p>` paragraphs.
+ *
+ * @param {unknown} payload
+ * @returns {{recapId:string, audience:"player"|"gm", title:string, journalName:string, html:string}|null}
+ */
+export function normalizeJournalExportPayload(payload) {
+  if (!payload || typeof payload !== "object") return null;
+  const recapId = typeof payload.recapId === "string" ? payload.recapId.trim() : "";
+  if (!recapId) return null;
+  const audience = typeof payload.audience === "string" ? payload.audience.trim().toLowerCase() : "";
+  if (!JOURNAL_AUDIENCES.includes(audience)) return null;
+  if (typeof payload.html !== "string") return null;
+  const rawHtml = payload.html.trim();
+  if (!rawHtml || rawHtml.length > JOURNAL_MAX_HTML_LENGTH) return null;
+  const title = typeof payload.title === "string" ? payload.title.trim() : "";
+  const journalNameRaw = typeof payload.journalName === "string" ? payload.journalName.trim() : "";
+  const journalName = journalNameRaw || title;
+  if (!journalName) return null;
+
+  const looksLikeHtml = /<[a-z][\s\S]*>/i.test(rawHtml);
+  const html = looksLikeHtml
+    ? rawHtml
+    : rawHtml
+      .split(/\n{2,}/)
+      .map((para) => para.trim())
+      .filter(Boolean)
+      .map((para) => `<p>${escapeHtml(para).replace(/\n/g, "<br>")}</p>`)
+      .join("\n");
+  return { recapId, audience, title: title || journalName, journalName, html };
+}
+
+function journalFlag(journal, key) {
+  if (typeof journal?.getFlag === "function") {
+    return journal.getFlag(JOURNAL_FLAG_SCOPE, key);
+  }
+  return journal?.flags?.[JOURNAL_FLAG_SCOPE]?.[key];
+}
+
+/**
+ * @param {Iterable<object>|null|undefined} journals JournalEntry documents (or plain objects with flags)
+ * @param {string} recapId
+ * @param {string} audience
+ */
+export function findExistingJournal(journals, recapId, audience) {
+  const wantedId = String(recapId || "").trim();
+  const wantedAudience = String(audience || "").trim().toLowerCase();
+  if (!wantedId || !wantedAudience || !journals) return null;
+  for (const journal of journals) {
+    if (String(journalFlag(journal, "recapId") || "").trim() !== wantedId) continue;
+    if (String(journalFlag(journal, "audience") || "").trim().toLowerCase() !== wantedAudience) continue;
+    return journal;
+  }
+  return null;
+}
+
+/** @param {"player"|"gm"} audience */
+export function journalOwnershipDefault(audience) {
+  return audience === "player" ? JOURNAL_OWNERSHIP_OBSERVER : JOURNAL_OWNERSHIP_NONE;
+}
+
+function journalPageData(payload) {
+  return {
+    name: JOURNAL_PAGE_NAME,
+    type: "text",
+    text: { format: JOURNAL_PAGE_FORMAT_HTML, content: payload.html },
+  };
+}
+
+function journalFlags(payload) {
+  return {
+    [JOURNAL_FLAG_SCOPE]: {
+      recapId: payload.recapId,
+      audience: payload.audience,
+      title: payload.title,
+    },
+  };
+}
+
+/** Data for JournalEntry.create (payload must already be normalized). */
+export function buildJournalCreateData(payload) {
+  return {
+    name: payload.journalName,
+    ownership: { default: journalOwnershipDefault(payload.audience) },
+    flags: journalFlags(payload),
+    pages: [journalPageData(payload)],
+  };
+}
+
+/**
+ * Data for updating an existing export: `entry` goes to JournalEntry.update;
+ * `page` goes to the existing text page's update (or createEmbeddedDocuments when none).
+ */
+export function buildJournalUpdateData(payload) {
+  return {
+    entry: {
+      name: payload.journalName,
+      ownership: { default: journalOwnershipDefault(payload.audience) },
+      flags: journalFlags(payload),
+    },
+    page: journalPageData(payload),
+  };
+}
+
+/** First text page of a journal (the export page), or null. */
+export function findJournalExportPage(journal) {
+  const pages = journal?.pages?.contents ?? journal?.pages;
+  if (!pages) return null;
+  for (const page of pages) {
+    if (page?.type === "text") return page;
+  }
+  return null;
+}
+
+/**
+ * Upsert a recap JournalEntry. Foundry globals are injected so this is testable.
+ *
+ * @param {unknown} payload raw hub payload
+ * @param {{ journals: Iterable<object>, JournalEntryClass: { create: Function }, isActiveGm: boolean }} deps
+ * @returns {Promise<{action:"created"|"updated"|"ignored", journal?: object, reason?: string}>}
+ */
+export async function applyJournalExport(payload, deps) {
+  if (!deps?.isActiveGm) return { action: "ignored", reason: "not-active-gm" };
+  const normalized = normalizeJournalExportPayload(payload);
+  if (!normalized) return { action: "ignored", reason: "invalid-payload" };
+
+  const existing = findExistingJournal(deps.journals, normalized.recapId, normalized.audience);
+  if (!existing) {
+    const journal = await deps.JournalEntryClass.create(buildJournalCreateData(normalized));
+    return { action: "created", journal };
+  }
+
+  const update = buildJournalUpdateData(normalized);
+  await existing.update(update.entry);
+  const page = findJournalExportPage(existing);
+  if (page) {
+    await page.update(update.page);
+  } else {
+    await existing.createEmbeddedDocuments("JournalEntryPage", [update.page]);
+  }
+  return { action: "updated", journal: existing };
+}
