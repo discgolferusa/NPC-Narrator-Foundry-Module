@@ -16,6 +16,7 @@ import {
   NARRATOR_CHAT_PORTRAIT,
   NARRATOR_PORTRAIT_UPLOAD_DIR,
   actorPortraitTokenUpdate,
+  applyJournalExport,
   isFilePickerDirectoryExistsError,
   portraitFileExtension,
   portraitUploadDirSegments,
@@ -25,6 +26,17 @@ import {
   shouldMirrorCampaignTextToFoundryChat,
   shouldOwnFoundryHub,
   whisperTargets as whisperTargetsPure,
+  userFacingFoundryError,
+  sessionExpiryState,
+  resolveSpeakingActor,
+  partyLabelForPlayerId,
+  npcDisplayName,
+  isNarratorNpcToken,
+  buildTableStatusHtml,
+  helpHtml,
+  journalNoticeCopy,
+  campaignAudioUrl,
+  shouldPlayFoundryAudio,
 } from "./narrator-pure.js";
 import {
   assembleVttWorldBundle,
@@ -46,6 +58,10 @@ let partyCharactersCache = null;
 let npcsCache = null;
 /** @type {Array<{id:string,name:string}>|null} */
 let locationsCache = null;
+let hubConnected = false;
+let expiryWarnShown = false;
+let foundryAudioMuted = false;
+let foundryAudioVolume = 0.8;
 
 function bestNameMatch(name, items, nameKey = "name") {
   return bestNameMatchPure(name, items, nameKey);
@@ -149,6 +165,7 @@ async function stopHub() {
   }
   const connection = hubConnection;
   hubConnection = null;
+  hubConnected = false;
   if (connection) {
     try {
       await connection.stop();
@@ -188,11 +205,23 @@ async function startHub() {
     void handleCampaignText(payload);
   });
 
+  hubConnection.on("campaignJournalExport", (payload) => {
+    void handleCampaignJournalExport(payload);
+  });
+
+  hubConnection.on("playCampaignAudio", (payload) => {
+    void handlePlayCampaignAudio(payload);
+  });
+
   hubConnection.on("forceDisconnect", () => {
     // Server revoked the session — drop hub without waiting for ClientTimeout.
     void (async () => {
+      hubConnected = false;
       await setSession(null);
       await stopHub();
+      ui.notifications.warn(
+        "NPC Narrator unbound this world. Generate a new pairing code in GM Console → Prepare → Foundry, then /narrator bind.",
+      );
     })();
   });
 
@@ -216,6 +245,7 @@ async function startHub() {
   heartbeatTimer = setInterval(() => {
     hubConnection?.invoke("Heartbeat").catch(() => {});
   }, 10000);
+  hubConnected = true;
   ui.notifications.info("NPC Narrator: connected to campaign channel.");
 }
 
@@ -259,8 +289,18 @@ async function refreshCatalogs() {
     if (locations.response.ok) {
       locationsCache = locations.data?.locations || [];
     }
+    if (!party.response.ok || !npcs.response.ok || !locations.response.ok) {
+      ui.notifications.warn(
+        userFacingFoundryError(
+          party.response.ok ? npcs.response.status : party.response.status,
+          party.response.ok ? npcs.data : party.data,
+          "Could not refresh NPC Narrator catalogs. Mapping lists may be empty until you /narrator bind again.",
+        ),
+      );
+    }
   } catch (err) {
     console.warn(`${MODULE_ID} catalog refresh failed`, err);
+    ui.notifications.warn("Could not refresh NPC Narrator catalogs. Check the editor URL and bind, then try again.");
   }
 }
 
@@ -547,11 +587,35 @@ function resolvePlayerIdForActor(actor) {
 }
 
 function resolvePlayerIdForUser() {
-  const actor =
-    game.user.character ||
-    canvas.tokens?.controlled?.[0]?.actor ||
-    game.actors?.find((a) => a.isOwner);
-  return resolvePlayerIdForActor(actor) || getPlayerMapping();
+  const assignedActor = game.user.character || null;
+  const controlledActors = (canvas.tokens?.controlled || []).map((t) => t?.actor).filter(Boolean);
+  const ownedActors = (game.actors?.contents || []).filter((a) => a?.isOwner);
+  const actor = resolveSpeakingActor({ assignedActor, controlledActors, ownedActors });
+  return resolvePlayerIdForActor(actor) || (assignedActor ? getPlayerMapping() : null);
+}
+
+function currentSceneLocationId() {
+  const sceneId = canvas?.scene?.id || game.scenes?.current?.id || null;
+  if (!sceneId) return null;
+  return getLocationMaps()[sceneId] || null;
+}
+
+function currentSceneLocationName() {
+  const locationId = currentSceneLocationId();
+  if (!locationId) return "";
+  const hit = (locationsCache || []).find((loc) => loc.id === locationId);
+  return hit?.name || locationId;
+}
+
+function tokenIsNarratorNpc(token) {
+  return isNarratorNpcToken({
+    actorId: token?.actor?.id,
+    actorName: token?.actor?.name || token?.name,
+    npcOverrides: getNpcOverrides(),
+    partyMaps: getPartyMaps(),
+    userPartyMaps: getUserPartyMaps(),
+    npcs: npcsCache || [],
+  });
 }
 
 function resolveNpcIdForActor(actor) {
@@ -611,7 +675,7 @@ function applyNarratorChatPortrait(message, root) {
     const actor =
       message?.speakerActor
       || (message?.speaker?.actor ? game.actors.get(message.speaker.actor) : null);
-    src = resolveChatPortraitSrc("npc", actor);
+    src = actor?.getFlag?.(FLAG_SCOPE, "portraitSrc") || resolveChatPortraitSrc("npc", actor);
   }
   if (!applyChatPortraitSrc(root, src)) {
     // Foundry may finish painting the avatar after the render hook; retry once.
@@ -620,10 +684,10 @@ function applyNarratorChatPortrait(message, root) {
 }
 
 async function postChatLine({ content, alias, role, visibility, foundryUserId, requestId, npcId, npcName }) {
-  if (!content?.trim()) return;
-  if (requestId && role && chatAlreadyPosted(requestId, role)) return;
+  if (!content?.trim()) return null;
+  if (requestId && role && chatAlreadyPosted(requestId, role)) return null;
   const fingerprint = chatLineFingerprint(role, content);
-  if (fingerprint && chatFingerprintPosted(fingerprint, requestId)) return;
+  if (fingerprint && chatFingerprintPosted(fingerprint, requestId)) return null;
 
   const isWhisper = visibility === "whisper";
   let body = escapeHtml(content.trim());
@@ -661,7 +725,7 @@ async function postChatLine({ content, alias, role, visibility, foundryUserId, r
   }
 
   try {
-    await ChatMessage.create(data);
+    return await ChatMessage.create(data);
   } catch (err) {
     console.warn(`${MODULE_ID} chat create failed`, err);
     // Retry without type/style in case the system rejects our choices.
@@ -671,7 +735,7 @@ async function postChatLine({ content, alias, role, visibility, foundryUserId, r
       flags: data.flags,
     };
     if (isWhisper) fallback.whisper = data.whisper;
-    await ChatMessage.create(fallback);
+    return await ChatMessage.create(fallback);
   }
 }
 
@@ -843,7 +907,7 @@ async function bindWithPairingCode(pairingToken, options = {}) {
   }
 
   if (!raw.ok) {
-    throw new Error(sessionData?.error || `Pairing failed (HTTP ${raw.status}).`);
+    throw new Error(userFacingFoundryError(raw.status, sessionData, `Pairing failed (HTTP ${raw.status}).`));
   }
 
   if (!sessionData?.session_token) {
@@ -898,9 +962,11 @@ async function unbindSession() {
       });
       if (!res.ok) {
         console.warn(`${MODULE_ID} server session revoke returned ${res.status}`);
+        ui.notifications.warn("NPC Narrator unbound locally, but the server session could not be revoked. Generate a new pairing code before binding again.");
       }
     } catch (err) {
       console.warn(`${MODULE_ID} server session revoke failed`, err);
+      ui.notifications.warn("NPC Narrator unbound locally, but the server session could not be revoked. Check the editor URL, then bind again if needed.");
     }
   }
   await stopHub();
@@ -911,6 +977,15 @@ async function unbindSession() {
 }
 
 async function sendNpcTurn({ text, npcId, visibility }) {
+  const session = getSession();
+  if (!session?.sessionToken) {
+    throw new Error("Bind the Foundry world to NPC Narrator before talking to an NPC.");
+  }
+  const expiry = sessionExpiryState(session.expiresAt);
+  if (expiry.expired) {
+    throw new Error(expiry.label);
+  }
+
   const playerId = resolvePlayerIdForUser();
   if (!playerId) {
     throw new Error("Map your Foundry character to a party member first (NPC Narrator → Character mapping).");
@@ -919,19 +994,39 @@ async function sendNpcTurn({ text, npcId, visibility }) {
     throw new Error("Could not match this token to an NPC. Ask the GM to set an NPC override.");
   }
 
+  const access = await apiFetch(`/api/foundry/scene/access?player_id=${encodeURIComponent(playerId)}`);
+  if (access.response.ok && access.data && access.data.allowed === false) {
+    throw new Error(userFacingFoundryError(403, { error: "off_scene", ...access.data }));
+  }
+
   const requestId = foundry.utils.randomID?.() || crypto.randomUUID();
+  const speaker = partyLabelForPlayerId(playerId, partyCharactersCache || [])
+    || game.user.character?.name
+    || game.user.name;
+  const npcName = npcDisplayName(npcId, npcsCache || [], "NPC");
 
   // Post the question first so chat order is player → narrator → NPC (SignalR captions
   // for foundry_npc_turn are ignored; replies come from the HTTP JSON below).
   await postChatLine({
     content: text,
-    alias: game.user.character?.name || game.user.name,
+    alias: speaker,
     role: "player",
     visibility,
     foundryUserId: game.user.id,
     requestId,
   });
 
+  const thinking = await postChatLine({
+    content: `${npcName} is thinking…`,
+    alias: "Narrator",
+    role: "narrator",
+    visibility,
+    foundryUserId: game.user.id,
+    requestId: `${requestId}-thinking`,
+  });
+  ui.notifications.info(`NPC Narrator: sending to ${npcName}…`);
+
+  const locationId = currentSceneLocationId();
   const { response, data } = await apiFetch("/api/foundry/npc-turn", {
     method: "POST",
     body: JSON.stringify({
@@ -941,16 +1036,232 @@ async function sendNpcTurn({ text, npcId, visibility }) {
       visibility,
       foundry_user_id: game.user.id,
       request_id: requestId,
+      ...(locationId ? { location_id: locationId } : {}),
     }),
   });
 
+  if (thinking?.id) {
+    try {
+      await thinking.delete();
+    } catch {
+      /* ignore */
+    }
+  }
+
   if (!response.ok) {
-    throw new Error(data?.error || `NPC turn failed (${response.status})`);
+    await postChatLine({
+      content: userFacingFoundryError(response.status, data, "The NPC could not answer. Try again."),
+      alias: "Narrator",
+      role: "narrator",
+      visibility,
+      foundryUserId: game.user.id,
+      requestId: `${requestId}-error`,
+    });
+    throw new Error(userFacingFoundryError(response.status, data, `NPC turn failed (${response.status})`));
   }
 
   await postTurnRepliesToChat(data, visibility, game.user.id, requestId);
 
   return data;
+}
+
+async function handleCampaignJournalExport(payload) {
+  try {
+    const result = await applyJournalExport(payload, {
+      journals: game.journal?.contents ?? [],
+      JournalEntryClass: JournalEntry,
+      isActiveGm: shouldOwnFoundryHub(game.user, game.users?.activeGM),
+    });
+    if (result.action === "ignored") {
+      if (result.reason && result.reason !== "not-active-gm") {
+        console.warn(`${MODULE_ID} journal export ignored`, result.reason);
+      }
+      return;
+    }
+    const notice = journalNoticeCopy(payload);
+    ui.notifications.info(notice.gmNotice);
+    if (result.journal?.sheet?.render) {
+      result.journal.sheet.render(true);
+    }
+    if (notice.audience === "player") {
+      const playerIds = (game.users?.contents || []).filter((u) => !u.isGM).map((u) => u.id);
+      if (playerIds.length) {
+        await ChatMessage.create({
+          content: escapeHtml(notice.playerNotice),
+          whisper: playerIds,
+        });
+      }
+    }
+  } catch (err) {
+    console.warn(`${MODULE_ID} journal export failed`, err);
+    ui.notifications.error("NPC Narrator could not write the recap or handout journal.");
+  }
+}
+
+async function handlePlayCampaignAudio(payload) {
+  if (!shouldOwnFoundryHub(game.user, game.users?.activeGM)) return;
+  if (!shouldPlayFoundryAudio(payload, getSession(), foundryAudioMuted)) return;
+  const url = campaignAudioUrl(payload, editorBaseUrl());
+  if (!url) return;
+  try {
+    const response = await fetch(url, { headers: { ...authHeaders() } });
+    if (!response.ok) {
+      ui.notifications.warn(userFacingFoundryError(response.status, null, "Could not load NPC speech."));
+      return;
+    }
+    const blob = await response.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    const volume = Math.min(1, Math.max(0, Number(foundryAudioVolume) || 0.8));
+    if (globalThis.foundry?.audio?.AudioHelper?.play) {
+      await foundry.audio.AudioHelper.play({ src: objectUrl, volume, loop: false }, false);
+    } else if (globalThis.AudioHelper?.play) {
+      await AudioHelper.play({ src: objectUrl, volume, loop: false }, false);
+    } else {
+      const audio = new Audio(objectUrl);
+      audio.volume = volume;
+      await audio.play();
+    }
+  } catch (err) {
+    console.warn(`${MODULE_ID} Foundry audio playback failed`, err);
+    ui.notifications.warn("NPC Narrator could not play speech in Foundry. Check mute/volume, or route audio to Discord.");
+  }
+}
+
+function warnIfSessionExpiring() {
+  const session = getSession();
+  if (!session?.sessionToken || expiryWarnShown) return;
+  const expiry = sessionExpiryState(session.expiresAt);
+  if (expiry.expired) {
+    expiryWarnShown = true;
+    ui.notifications.error(expiry.label);
+    return;
+  }
+  if (expiry.warn) {
+    expiryWarnShown = true;
+    ui.notifications.warn(expiry.label);
+  }
+}
+
+function sceneMappingChecklist() {
+  const tokens = canvas?.tokens?.placeables || [];
+  const unmappedParty = [];
+  const unmappedNpcs = [];
+  for (const token of tokens) {
+    const actor = token?.actor;
+    if (!actor) continue;
+    const partyMapped = Boolean(getPartyMaps()[actor.id] || guessPartyPlayerId(actor));
+    const npcMapped = Boolean(getNpcOverrides()[actor.id] || guessNpcId(actor));
+    if (actor.hasPlayerOwner && !partyMapped) unmappedParty.push(actor.name);
+    if (!actor.hasPlayerOwner && !npcMapped) unmappedNpcs.push(actor.name);
+  }
+  return {
+    unmappedParty: [...new Set(unmappedParty)],
+    unmappedNpcs: [...new Set(unmappedNpcs)],
+  };
+}
+
+async function showTableStatus() {
+  const session = getSession();
+  const playerId = resolvePlayerIdForUser();
+  const token = canvas?.tokens?.hover || [...(game.user.targets || [])][0] || null;
+  const checklist = game.user.isGM ? sceneMappingChecklist() : { unmappedParty: [], unmappedNpcs: [] };
+  const html = buildTableStatusHtml({
+    bound: Boolean(session?.sessionToken),
+    campaignId: session?.campaignId,
+    expiresAt: session?.expiresAt,
+    hubConnected,
+    playerLabel: partyLabelForPlayerId(playerId, partyCharactersCache || []),
+    playerMapped: Boolean(playerId),
+    tokenName: token?.name || token?.actor?.name || "",
+    tokenNpcName: token ? npcDisplayName(resolveNpcIdForToken(token), npcsCache || [], "") : "",
+    tokenIsNpc: token ? tokenIsNarratorNpc(token) : false,
+    locationName: currentSceneLocationName(),
+    isGM: Boolean(game.user.isGM),
+    unmappedParty: checklist.unmappedParty,
+    unmappedNpcs: checklist.unmappedNpcs,
+  });
+  await ChatMessage.create({ content: html, whisper: [game.user.id] });
+}
+
+async function unmapCharacter() {
+  const actor = resolveSpeakingActor({
+    assignedActor: game.user.character || null,
+    controlledActors: (canvas.tokens?.controlled || []).map((t) => t?.actor).filter(Boolean),
+    ownedActors: (game.actors?.contents || []).filter((a) => a?.isOwner),
+  });
+  if (!actor) {
+    ui.notifications.warn("Assign a character or select your token first.");
+    return;
+  }
+  await savePartyMap(actor.id, null);
+  ui.notifications.info(`NPC Narrator: cleared character map for ${actor.name}.`);
+}
+
+async function openSceneLocationMapping(scene) {
+  if (!game.user.isGM) {
+    ui.notifications.error("Only a GM can map a scene to a Narrator location.");
+    return;
+  }
+  if (!scene) {
+    ui.notifications.warn("Open a Scene first.");
+    return;
+  }
+  if (!(await requireBoundSessionForAuthoring())) return;
+  await refreshCatalogs();
+  const current = getLocationMaps()[scene.id] || "";
+  const options = [
+    `<option value="">(None — unmapped)</option>`,
+    ...(locationsCache || []).map((loc) => {
+      const sel = loc.id === current ? " selected" : "";
+      return `<option value="${escapeHtml(loc.id)}"${sel}>${escapeHtml(loc.name || loc.id)}</option>`;
+    }),
+  ].join("");
+  const result = await dialogWait({
+    title: "NPC Narrator — Map scene location",
+    content: `<div class="npc-narrator-dialog"><p><strong>Scene:</strong> ${escapeHtml(scene.name)}</p><div class="form-group"><label>Narrator location</label><select name="location">${options}</select></div></div>`,
+    buttons: [
+      {
+        action: "save",
+        label: "Save",
+        default: true,
+        callback: (_event, button) => String(button.form?.elements?.location?.value || "").trim(),
+      },
+      { action: "cancel", label: "Cancel" },
+    ],
+  });
+  if (result === "cancel" || result == null) return;
+  await setLocationMap(scene.id, typeof result === "string" ? result : "");
+  ui.notifications.info(
+    result
+      ? `NPC Narrator: mapped ${scene.name} to that location.`
+      : `NPC Narrator: cleared location map for ${scene.name}.`,
+  );
+}
+
+async function bulkMapCurrentScene() {
+  if (!game.user.isGM) return;
+  if (!(await requireBoundSessionForAuthoring())) return;
+  await refreshCatalogs();
+  let mapped = 0;
+  for (const token of canvas?.tokens?.placeables || []) {
+    const actor = token?.actor;
+    if (!actor) continue;
+    if (actor.hasPlayerOwner && !getPartyMaps()[actor.id]) {
+      const guess = guessPartyPlayerId(actor);
+      if (guess) {
+        await setPartyMap(actor.id, guess);
+        mapped += 1;
+      }
+    }
+    if (!actor.hasPlayerOwner && !getNpcOverrides()[actor.id]) {
+      const guess = guessNpcId(actor);
+      if (guess) {
+        await setNpcOverride(actor.id, guess);
+        mapped += 1;
+      }
+    }
+  }
+  ui.notifications.info(`NPC Narrator: mapped ${mapped} actor${mapped === 1 ? "" : "s"} on this scene by unique name.`);
 }
 
 /**
@@ -988,15 +1299,29 @@ async function promptMessageForTargetedNpc(visibility) {
   await promptMessage(token, visibility);
 }
 
-async function promptMessage(token, visibility) {
+async function promptMessage(token, visibility, draft = "") {
   if (!token?.actor) {
     ui.notifications.warn("NPC Narrator: that token has no actor.");
     return;
   }
+  if (!getSession()?.sessionToken) {
+    ui.notifications.warn("Bind the Foundry world to NPC Narrator before talking to an NPC.");
+    return;
+  }
+  if (!resolvePlayerIdForUser()) {
+    ui.notifications.warn("Map your Foundry character to a party member first (NPC Narrator → Character mapping).");
+    await openCharacterMapping();
+    return;
+  }
+  if (!tokenIsNarratorNpc(token) && !game.user.isGM) {
+    ui.notifications.warn("That token is not a Narrator NPC. Ask the GM to map it.");
+    return;
+  }
 
   const npcId = resolveNpcIdForToken(token);
-  const npcName = token?.name || token?.actor?.name || "NPC";
-  const title = visibility === "whisper" ? `Whisper to ${npcName}` : `Chat with ${npcName}`;
+  const tokenName = token?.name || token?.actor?.name || "NPC";
+  const titleNpc = npcDisplayName(npcId, npcsCache || [], tokenName);
+  const title = visibility === "whisper" ? `Whisper to ${titleNpc}` : `Chat with ${titleNpc}`;
 
   if (!npcId && !game.user.isGM) {
     ui.notifications.error("Could not match this token to an NPC. Ask the GM to map it.");
@@ -1005,7 +1330,7 @@ async function promptMessage(token, visibility) {
 
   let resolvedNpcId = npcId;
   if (!resolvedNpcId && game.user.isGM) {
-    resolvedNpcId = await pickNpcId(npcName);
+    resolvedNpcId = await pickNpcId(tokenName);
     if (!resolvedNpcId) return;
     if (token.actor) {
       try {
@@ -1016,12 +1341,13 @@ async function promptMessage(token, visibility) {
     }
   }
 
+  const displayName = npcDisplayName(resolvedNpcId, npcsCache || [], tokenName);
   const content = `
     <div class="npc-narrator-dialog">
-      <p class="npc-narrator-status">${resolvedNpcId ? `NPC: <code>${escapeHtml(resolvedNpcId)}</code>` : ""}</p>
+      <p class="npc-narrator-status">Talking to <strong>${escapeHtml(displayName)}</strong></p>
       <div class="form-group">
         <label>Message</label>
-        <textarea name="message" id="npc-narrator-text" rows="4" style="width:100%"></textarea>
+        <textarea name="message" id="npc-narrator-text" rows="4" style="width:100%">${escapeHtml(draft)}</textarea>
       </div>
     </div>`;
 
@@ -1050,9 +1376,10 @@ async function promptMessage(token, visibility) {
   if (!text) return;
   try {
     await sendNpcTurn({ text, npcId: resolvedNpcId, visibility });
-    ui.notifications.info("NPC Narrator: message sent.");
+    ui.notifications.info(`NPC Narrator: ${displayName} replied.`);
   } catch (err) {
     ui.notifications.error(err.message || String(err));
+    await promptMessage(token, visibility, text);
   }
 }
 
@@ -1193,15 +1520,26 @@ function addActorDirectoryNarratorOptions(menuItems) {
 }
 
 function addSceneDirectoryNarratorOptions(menuItems) {
-  menuItems.push({
-    name: "NPC Narrator: Create Location…",
-    icon: '<i class="fas fa-map-location-dot"></i>',
-    condition: (target) => game.user.isGM && Boolean(game.scenes.get(directoryEntryId(target))),
-    callback: async (target) => {
-      const scene = game.scenes.get(directoryEntryId(target));
-      if (scene) await openCreateNarratorLocationFromScene(scene);
+  menuItems.push(
+    {
+      name: "NPC Narrator: Create Location…",
+      icon: '<i class="fas fa-map-location-dot"></i>',
+      condition: (target) => game.user.isGM && Boolean(game.scenes.get(directoryEntryId(target))),
+      callback: async (target) => {
+        const scene = game.scenes.get(directoryEntryId(target));
+        if (scene) await openCreateNarratorLocationFromScene(scene);
+      },
     },
-  });
+    {
+      name: "NPC Narrator: Map Location…",
+      icon: '<i class="fas fa-map"></i>',
+      condition: (target) => game.user.isGM && Boolean(game.scenes.get(directoryEntryId(target))),
+      callback: async (target) => {
+        const scene = game.scenes.get(directoryEntryId(target));
+        if (scene) await openSceneLocationMapping(scene);
+      },
+    },
+  );
 }
 
 function addTokenNarratorContextOptions(application, menuItems) {
@@ -1209,6 +1547,10 @@ function addTokenNarratorContextOptions(application, menuItems) {
     {
       name: "NPC Narrator: Chat",
       icon: '<i class="fas fa-comments"></i>',
+      condition: (li) => {
+        const token = tokenFromContextApplication(application, li);
+        return Boolean(token && (tokenIsNarratorNpc(token) || game.user.isGM));
+      },
       callback: (li) => {
         const token = tokenFromContextApplication(application, li);
         if (token) void promptMessage(token, "chat");
@@ -1218,6 +1560,10 @@ function addTokenNarratorContextOptions(application, menuItems) {
     {
       name: "NPC Narrator: Whisper",
       icon: '<i class="fas fa-user-secret"></i>',
+      condition: (li) => {
+        const token = tokenFromContextApplication(application, li);
+        return Boolean(token && (tokenIsNarratorNpc(token) || game.user.isGM));
+      },
       callback: (li) => {
         const token = tokenFromContextApplication(application, li);
         if (token) void promptMessage(token, "whisper");
@@ -1301,7 +1647,7 @@ function tokenCanOpenHud(token, event) {
  * Players need our own right-click menu to Chat/Whisper NPCs.
  */
 function shouldShowPlayerTokenContextMenu(token, event) {
-  return Boolean(token?.actor && !tokenCanOpenHud(token, event));
+  return Boolean(token?.actor && !tokenCanOpenHud(token, event) && tokenIsNarratorNpc(token));
 }
 
 let _npcNarratorMenuOpenedAt = 0;
@@ -1670,15 +2016,22 @@ async function syncNarratorPortraitToActor(actor, npcIdOverride = null) {
   const update = actorPortraitTokenUpdate(path);
   await actor.update(update);
 
-  // linked=false so unlinked NPC tokens on the current scene are included.
-  const tokens = typeof actor.getActiveTokens === "function" ? actor.getActiveTokens(false) : [];
+  try {
+    await actor.setFlag(FLAG_SCOPE, "portraitSrc", path);
+  } catch (err) {
+    console.warn(`${MODULE_ID} could not flag narrator portrait`, err);
+  }
+
   let placedUpdated = 0;
-  for (const token of tokens || []) {
-    try {
-      await token.document.update({ "texture.src": path });
-      placedUpdated += 1;
-    } catch (err) {
-      console.warn(`${MODULE_ID} placed token portrait update skipped`, err);
+  for (const scene of game.scenes?.contents || []) {
+    for (const token of scene.tokens?.contents || []) {
+      if (token.actorId !== actor.id) continue;
+      try {
+        await token.update({ "texture.src": path });
+        placedUpdated += 1;
+      } catch (err) {
+        console.warn(`${MODULE_ID} placed token portrait update skipped`, err);
+      }
     }
   }
 
@@ -1688,7 +2041,7 @@ async function syncNarratorPortraitToActor(actor, npcIdOverride = null) {
     );
   } else {
     ui.notifications.info(
-      `Synced Narrator portrait onto ${actor.name} (sheet + prototype token). No placed tokens on this scene were updated.`,
+      `Synced Narrator portrait onto ${actor.name} (sheet + prototype token). No placed tokens were updated.`,
     );
   }
   return path;
@@ -1797,6 +2150,13 @@ function addSceneNarratorCreateControl(controls, scene) {
       void openCreateNarratorLocationFromScene(scene);
     },
   });
+  controls.push({
+    icon: "fa-solid fa-map",
+    label: "Map Narrator Location",
+    onClick: () => {
+      void openSceneLocationMapping(scene);
+    },
+  });
 }
 
 async function openBindDialog() {
@@ -1806,8 +2166,9 @@ async function openBindDialog() {
   }
 
   const session = getSession();
+  const expiry = sessionExpiryState(session?.expiresAt);
   const status = session
-    ? `Bound to campaign <code>${escapeHtml(session.campaignId)}</code>`
+    ? `Bound to campaign <code>${escapeHtml(session.campaignId)}</code>${expiry.known ? `<br>${escapeHtml(expiry.label)}` : ""}`
     : "Not bound.";
   const baseUrl = editorBaseUrl();
 
@@ -2070,19 +2431,28 @@ async function openVttImportDialog() {
     });
     const { response, data: body } = res;
     if (!response.ok) {
-      ui.notifications.error(body?.error || `Import failed (${response.status})`);
+      ui.notifications.error(userFacingFoundryError(response.status, body, `Import failed (${response.status})`));
       return;
     }
 
     const reviewPath = body?.review_url || `/import.html?job=${body?.job_id}`;
     const reviewUrl = `${editorBaseUrl()}${reviewPath.startsWith("/") ? "" : "/"}${reviewPath}`;
     ui.notifications.info(
-      `NPC Narrator: import job started (${bundle.meta.char_count.toLocaleString()} chars). Finish review in the browser.`
+      `NPC Narrator: import job started (${bundle.meta.char_count.toLocaleString()} chars). Finish review at ${reviewUrl}`
     );
+    if (destination === "create_new") {
+      ui.notifications.warn(
+        `This world is still bound to ${session?.campaignId || "the current campaign"}. After you approve the new campaign, generate a new Foundry pairing code for it and re-bind.`,
+      );
+    }
+    let opened = null;
     try {
-      window.open(reviewUrl, "_blank", "noopener");
+      opened = window.open(reviewUrl, "_blank", "noopener");
     } catch {
-      /* ignore popup blockers */
+      opened = null;
+    }
+    if (!opened) {
+      ui.notifications.warn(`Popup blocked. Open this review URL: ${reviewUrl}`);
     }
     console.info(`${MODULE_ID} VTT import job`, body?.job_id, reviewUrl);
   } catch (err) {
@@ -2257,6 +2627,31 @@ Hooks.once("init", () => {
     default: {},
   });
 
+  game.settings.register(MODULE_ID, "foundryAudioMuted", {
+    name: "Mute Foundry NPC speech",
+    hint: "When campaign audio is routed to Foundry, mute playback on this GM client.",
+    scope: "client",
+    config: true,
+    type: Boolean,
+    default: false,
+    onChange: (value) => {
+      foundryAudioMuted = Boolean(value);
+    },
+  });
+
+  game.settings.register(MODULE_ID, "foundryAudioVolume", {
+    name: "Foundry NPC speech volume",
+    hint: "Playback volume when campaign audio is routed to Foundry (0–1).",
+    scope: "client",
+    config: true,
+    type: Number,
+    default: 0.8,
+    range: { min: 0, max: 1, step: 0.05 },
+    onChange: (value) => {
+      foundryAudioVolume = Number(value);
+    },
+  });
+
   game.keybindings.register(MODULE_ID, "chatTargetedNpc", {
     name: "Chat with targeted NPC",
     hint: "Opens Chat for the NPC token you have targeted (players usually cannot open the Token HUD on NPCs).",
@@ -2298,7 +2693,12 @@ Hooks.once("ready", async () => {
     whisper: () => promptMessageForTargetedNpc("whisper"),
     refresh: refreshCatalogs,
     unbind: () => unbindSession(),
+    status: () => showTableStatus(),
+    maps: () => bulkMapCurrentScene(),
   };
+
+  foundryAudioMuted = Boolean(game.settings.get(MODULE_ID, "foundryAudioMuted"));
+  foundryAudioVolume = Number(game.settings.get(MODULE_ID, "foundryAudioVolume") || 0.8);
 
   const session = getSession();
   // Only Foundry's activeGM joins SignalR so co-GMs cannot flap the foundry presence slot.
@@ -2306,16 +2706,24 @@ Hooks.once("ready", async () => {
   if (session?.sessionToken) {
     try {
       await refreshCatalogs();
+      warnIfSessionExpiring();
       await reconcileFoundryHub();
     } catch (err) {
       console.warn(`${MODULE_ID} reconnect failed`, err);
-      ui.notifications.warn("NPC Narrator: could not reconnect. Re-bind if the session expired.");
+      ui.notifications.warn(
+        userFacingFoundryError(null, { error: err.message }, "NPC Narrator could not reconnect. Re-bind if the session expired."),
+      );
     }
   }
 
   Hooks.on("userConnected", () => {
     void reconcileFoundryHub().catch((err) => {
       console.warn(`${MODULE_ID} hub reconcile after userConnected failed`, err);
+    });
+  });
+  Hooks.on("userDisconnected", () => {
+    void reconcileFoundryHub().catch((err) => {
+      console.warn(`${MODULE_ID} hub reconcile after userDisconnected failed`, err);
     });
   });
 
@@ -2359,6 +2767,20 @@ Hooks.on("getHeaderControlsApplicationV2", (app, controls) => {
   }
 });
 
+Hooks.on("getSceneConfigHeaderButtons", (app, buttons) => {
+  if (!game.user.isGM) return;
+  const scene = app?.object || app?.document;
+  if (!scene) return;
+  buttons.unshift({
+    label: "NPC Narrator",
+    class: "npc-narrator-scene",
+    icon: "fas fa-map",
+    onclick: () => {
+      void openSceneLocationMapping(scene);
+    },
+  });
+});
+
 Hooks.on("getActorContextOptions", (_application, menuItems) => {
   addActorDirectoryNarratorOptions(menuItems);
 });
@@ -2370,6 +2792,7 @@ Hooks.on("getSceneContextOptions", (_application, menuItems) => {
 Hooks.on("renderTokenHUD", (hud, html) => {
   const token = hud.object;
   if (!token?.actor) return;
+  if (!tokenIsNarratorNpc(token) && !game.user.isGM) return;
   const root = html instanceof jQuery ? html : $(html);
   const col = root.find(".col.right");
   if (!col.length) return;
@@ -2408,7 +2831,11 @@ Hooks.on("chatMessage", (_log, message) => {
   if (!message.startsWith("/narrator")) return true;
   const parts = message.trim().split(/\s+/);
   const cmd = parts[1];
-  if (cmd === "bind" && game.user.isGM) {
+  if (cmd === "bind") {
+    if (!game.user.isGM) {
+      ui.notifications.warn("Only the GM can bind NPC Narrator.");
+      return false;
+    }
     openBindDialog();
     return false;
   }
@@ -2416,21 +2843,31 @@ Hooks.on("chatMessage", (_log, message) => {
     openCharacterMapping();
     return false;
   }
+  if (cmd === "unmap") {
+    void unmapCharacter();
+    return false;
+  }
+  if (cmd === "whoami" || cmd === "status") {
+    void showTableStatus();
+    return false;
+  }
+  if (cmd === "help") {
+    ChatMessage.create({ content: helpHtml(game.user.isGM), whisper: [game.user.id] });
+    return false;
+  }
+  if (cmd === "maps" && game.user.isGM) {
+    void showTableStatus();
+    return false;
+  }
   if (cmd === "chat" || cmd === "whisper") {
     void promptMessageForTargetedNpc(cmd);
     return false;
   }
-  if (cmd === "status") {
-    const s = getSession();
-    ChatMessage.create({
-      content: s
-        ? `NPC Narrator bound to <code>${escapeHtml(s.campaignId)}</code>`
-        : "NPC Narrator is not bound.",
-      whisper: [game.user.id],
-    });
-    return false;
-  }
-  return true;
+  ChatMessage.create({
+    content: helpHtml(game.user.isGM),
+    whisper: [game.user.id],
+  });
+  return false;
 });
 
 console.log(`${MODULE_ID} | Loaded`);
