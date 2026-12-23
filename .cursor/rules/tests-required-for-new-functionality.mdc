@@ -23,7 +23,7 @@ Docs-only, comment-only, or pure formatting changes do not need new tests. Confi
 | yaml-editor | `tests/YamlEditor.Tests` (xUnit; `WebApplicationFactory` for API/functional) |
 | middleware | Existing `tests/` layout; add/extend pytest (or project convention) modules |
 | discord-bot | Colocated `*.test.ts` / project test runner; cover command/handler paths |
-| foundry-module | Module test harness / project convention if present; otherwise add minimal automated checks |
+| foundry-module | Helper tests in `tests/*.test.js` plus Foundry journeys in `tests/integration/` |
 
 If a repo has no test project yet, **create one** as part of the same feature branch rather than skipping tests.
 
@@ -34,3 +34,5 @@ If a repo has no test project yet, **create one** as part of the same feature br
 3. Mention the tests (and how to run them) in the PR body test plan.
 
 Yaml editor: `dotnet test tests\YamlEditor.Tests\YamlEditor.Tests.csproj`
+
+Foundry-related module changes: `npm test` (includes `tests/integration/`). See `.cursor/rules/foundry-harness-required.mdc`.

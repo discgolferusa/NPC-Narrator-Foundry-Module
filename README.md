@@ -126,6 +126,8 @@ Foundry module → Yaml Editor (pairing, Bearer APIs, SignalR)
 
 See yaml-editor `docs/FOUNDRY_INTEGRATION.md` and this repo’s `docs/FOUNDRY_PACKAGE.md` for packaging / Foundry listing notes.
 
+Local integration tests: `docs/INTEGRATION_TESTING.md`. On a machine with licensed Foundry, `npm test` launches a copy of the `dev` world and runs Layer 1 (stub editor) and Layer 2 (local Yaml Editor).
+
 ## License
 
 Proprietary — see `LICENSE`. You may use the module with Foundry / NPC Narrator;
