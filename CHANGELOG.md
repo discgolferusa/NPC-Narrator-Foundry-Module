@@ -6,6 +6,8 @@ https://github.com/discgolferusa/NPC-Narrator-Foundry-Module/releases
 
 ## Unreleased
 
+- Table QOL: thinking/failure chat lines, NPC display names, richer `/narrator status`, `/narrator whoami|unmap|help|maps`, actionable errors, session expiry warnings, journal/handout notices, scene location maps on turns, off-scene gating, optional Foundry audio playback.
+- Recap and handout journals from `campaignJournalExport`.
 - GM **Import world into NPC Narrator** settings menu: harvest world journals/actors/scenes (no packs), folder preflight with reference-folder defaults, create-new or merge-into-bound destination, then `POST /api/vtt/import`.
 
 ## 0.2.9

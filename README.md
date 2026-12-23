@@ -4,16 +4,18 @@ Foundry VTT **v13–v14** module that links a world to an [NPC Narrator](https:/
 
 ## Features
 
-- GM pairs the world with a one-time code from the DM console (same pattern as Discord)
+- GM pairs the world with a one-time code from GM Console → Prepare → Foundry
 - Registers as a campaign **device** (`role: foundry`) on SignalR
 - **System-agnostic Actor sheet header button** → map party member / Narrator NPC
 - **GM authoring wizards** (create-only): Actor → Create Narrator NPC; Scene → Create Narrator Location
+- Map a scene to an existing Narrator location so turns carry that place
 - Mappings stored by **actor id** / **scene id** in world settings (duplicated docs start unmapped)
-- Token HUD: **Chat** or **Whisper** with an NPC (name-match + override)
-- Replies post to Foundry chat as **Narrator** and **NPC** lines
+- Token HUD: **Chat** or **Whisper** with a Narrator NPC (name-match + override)
+- Replies post to Foundry chat as **Narrator** and **NPC** lines, with a thinking line while the NPC answers
 - Whisper replies stay private to the sending player (+ GMs)
-- TTS follows the GM’s existing audio recipient (e.g. Discord)
-- **GM Sync Narrator portrait** on a mapped Actor: downloads the closed-mouth still and sets sheet + prototype token art (and updates placed tokens when possible)
+- TTS follows the GM’s audio recipient. Route Custom audio to Foundry to hear speech in the GM client
+- Recaps and handouts land as Foundry journals, with a table notice
+- **GM Sync Narrator portrait** on a mapped Actor: downloads the closed-mouth still and sets sheet + prototype token art (and updates placed tokens in every scene)
 
 ## Install
 
@@ -50,10 +52,10 @@ Creates `dist/module.zip` (top-level folder `npc-narrator/`, including `lib/sign
 
 ## GM setup
 
-1. In NPC Narrator DM console → Player Invites → **Generate Foundry Pairing Code**.
+1. In NPC Narrator GM Console → **Prepare** → **Foundry** → **Generate Foundry Pairing Code**.
 2. In Foundry: Module Settings → **Campaign pairing → Bind / Unbind** (or `/narrator bind` / `game.npcNarrator.bind()`), paste the code.
-3. Set **Campaign text output** → Specific device → the Foundry device.
-4. Set **Campaign audio output** as desired (e.g. Discord).
+3. Captions always reach a bound Foundry bridge. You do not need to point Campaign text output at Foundry.
+4. Set **Campaign audio output** as desired (Discord for Foundry + Discord, or Custom → the Foundry device to hear speech in Foundry).
 5. Open any Actor sheet → **NPC Narrator** header button (or right-click Actor Directory → Map actor).
 6. After mapping a Narrator NPC (and assigning a talking portrait in the DM Campaign Editor), use **Sync Narrator portrait** on the Actor sheet (or **Sync portrait** in the mapping dialog) so Foundry uses the same closed-mouth still players see.
 
@@ -97,9 +99,12 @@ Also available:
 |---------|-----|--------|
 | `/narrator bind` | GM | Open bind dialog |
 | `/narrator character` | Anyone | Map assigned/selected actor |
+| `/narrator unmap` | Anyone | Clear your character map |
 | `/narrator chat` | Anyone | Chat with targeted NPC |
 | `/narrator whisper` | Anyone | Whisper to targeted NPC |
-| `/narrator status` | Anyone | Show bind status |
+| `/narrator status` / `whoami` | Anyone | Bind, character, token, and session state |
+| `/narrator maps` | GM | Current scene mapping checklist |
+| `/narrator help` | Anyone | Command list |
 
 ## Mapping storage (copy-safe)
 

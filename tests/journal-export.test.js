@@ -99,6 +99,15 @@ describe("buildJournalCreateData / buildJournalUpdateData", () => {
       type: "text",
       text: { format: JOURNAL_PAGE_FORMAT_HTML, content: n.html },
     });
+    expect(data.pages[0].name).toBe("Recap");
+  });
+
+  it("titles handout pages as Handout", () => {
+    const created = buildJournalCreateData(
+      normalizeJournalExportPayload(payload({ recapId: "handout:letter", title: "Dock Letter" })),
+    );
+    expect(created.pages[0].name).toBe("Handout");
+    expect(created.ownership.default).toBe(JOURNAL_OWNERSHIP_OBSERVER);
   });
 
   it("gm audience is NONE", () => {

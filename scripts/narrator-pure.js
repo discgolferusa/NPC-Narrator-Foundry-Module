@@ -19,14 +19,20 @@ export function nameMatchScore(a, b) {
 export function bestNameMatch(name, items, nameKey = "name") {
   let best = null;
   let bestScore = 0;
+  let ties = 0;
   for (const item of items || []) {
     const score = nameMatchScore(name, item[nameKey]);
     if (score > bestScore) {
       bestScore = score;
       best = item;
+      ties = 1;
+    } else if (score === bestScore && score >= 80) {
+      ties += 1;
     }
   }
-  return bestScore >= 80 ? best : null;
+  // Ambiguous substring hits (Guard vs Guard Captain / Town Guard) must be mapped explicitly.
+  if (bestScore < 80 || ties !== 1) return null;
+  return best;
 }
 
 /** Strip simple HTML and collapse whitespace for wizard prefill. Non-strings are ignored. */
@@ -341,9 +347,260 @@ export function isFilePickerDirectoryExistsError(err) {
   return false;
 }
 
+// ---------------------------------------------------------------------------
+// Table QOL helpers (status, identity, errors, journals, audio)
+// ---------------------------------------------------------------------------
+
+export const SESSION_EXPIRY_WARN_MS = 2 * 60 * 60 * 1000;
+
+/**
+ * @param {string|Date|null|undefined} expiresAt
+ * @param {number} [nowMs]
+ */
+export function sessionExpiryState(expiresAt, nowMs = Date.now()) {
+  if (!expiresAt) return { known: false, expired: false, warn: false, label: "" };
+  const ms = expiresAt instanceof Date ? expiresAt.getTime() : Date.parse(String(expiresAt));
+  if (!Number.isFinite(ms)) return { known: false, expired: false, warn: false, label: "" };
+  const remaining = ms - nowMs;
+  if (remaining <= 0) {
+    return { known: true, expired: true, warn: true, remainingMs: remaining, label: "Session expired. Generate a new Foundry pairing code and re-bind." };
+  }
+  const hours = Math.max(1, Math.round(remaining / 3_600_000));
+  const warn = remaining <= SESSION_EXPIRY_WARN_MS;
+  return {
+    known: true,
+    expired: false,
+    warn,
+    remainingMs: remaining,
+    label: warn
+      ? `Session expires in about ${hours} hour${hours === 1 ? "" : "s"}. Re-bind soon from GM Console → Prepare → Foundry.`
+      : `Session expires in about ${hours} hour${hours === 1 ? "" : "s"}.`,
+  };
+}
+
+/**
+ * Map editor/API failures to the next step a GM or player can take.
+ * @param {number|null|undefined} status
+ * @param {unknown} data
+ * @param {string} [fallback]
+ */
+export function userFacingFoundryError(status, data, fallback = "NPC Narrator request failed.") {
+  const payload = data && typeof data === "object" ? data : {};
+  const error = String(payload.error || payload.detail || payload.message || "").trim();
+  const detail = String(payload.detail || payload.message || "").trim();
+  const combined = `${error} ${detail}`.toLowerCase();
+
+  if (status === 401 || /valid foundry session required/i.test(combined) || /session required/i.test(combined)) {
+    return "This Foundry session expired or was unbound. Ask the GM to generate a new pairing code in GM Console → Prepare → Foundry, then /narrator bind.";
+  }
+  if (/pairing/i.test(combined) && (status === 400 || status === 404 || status === 410)) {
+    return "That pairing code is invalid or expired. Generate a new Foundry pairing code in GM Console → Prepare → Foundry.";
+  }
+  if (error === "npc_not_in_campaign" || /npc_id is not part of/i.test(combined)) {
+    return "That token is mapped to an NPC that is not in this campaign. Ask the GM to remap the actor.";
+  }
+  if (error === "off_scene" || status === 403 && /off scene|waiting for your scene/i.test(combined)) {
+    const group = String(payload.group_name || "").trim();
+    const message = String(payload.message || "").trim();
+    if (message) return message;
+    return group
+      ? `Waiting for your scene. Your character is off scene (${group}).`
+      : "Waiting for your scene. Your character is off scene.";
+  }
+  if (status === 429 || /rate limit|too many/i.test(combined)) {
+    return "NPC Narrator is busy. Wait a moment and try again.";
+  }
+  if (/voice is not included|voice not/i.test(combined)) {
+    return "Voice is not on this plan. Captions still work; upgrade on Account to hear NPC speech.";
+  }
+  if (/vtt/i.test(combined) && /not included|subscription/i.test(combined)) {
+    return "Foundry VTT is not on this plan. Check Account or contact support.";
+  }
+  if (error) return error;
+  if (detail) return detail;
+  if (status) return `${fallback} (HTTP ${status})`;
+  return fallback;
+}
+
+/**
+ * Prefer the assigned character. Do not fall through to a random owned actor.
+ *
+ * @param {{
+ *   assignedActor?: {id?: string}|null,
+ *   controlledActors?: Array<{id?: string}>,
+ *   ownedActors?: Array<{id?: string}>,
+ * }} input
+ */
+export function resolveSpeakingActor(input = {}) {
+  if (input.assignedActor?.id) return input.assignedActor;
+  const controlled = (input.controlledActors || []).filter((a) => a?.id);
+  if (controlled.length === 1) return controlled[0];
+  const owned = (input.ownedActors || []).filter((a) => a?.id);
+  if (!input.assignedActor && owned.length === 1) return owned[0];
+  return null;
+}
+
+/**
+ * @param {string|null|undefined} playerId
+ * @param {Array<{player_id?: string, id?: string, label?: string, name?: string}>} party
+ */
+export function partyLabelForPlayerId(playerId, party) {
+  const wanted = String(playerId || "").trim();
+  if (!wanted) return "";
+  const hit = (party || []).find((c) => String(c.player_id || c.id || "").trim() === wanted);
+  return String(hit?.label || hit?.name || wanted).trim();
+}
+
+/**
+ * @param {string|null|undefined} npcId
+ * @param {Array<{id?: string, name?: string}>} npcs
+ * @param {string} [fallback]
+ */
+export function npcDisplayName(npcId, npcs, fallback = "NPC") {
+  const wanted = String(npcId || "").trim();
+  if (!wanted) return fallback;
+  const hit = (npcs || []).find((n) => String(n.id || "").trim() === wanted);
+  return String(hit?.name || fallback || wanted).trim() || fallback;
+}
+
+/**
+ * Chat/Whisper is for Narrator NPCs, not party actors.
+ * Unmapped tokens still qualify when a unique name match exists so the GM can confirm.
+ *
+ * @param {{
+ *   actorId?: string|null,
+ *   actorName?: string|null,
+ *   npcOverrides?: Record<string,string>,
+ *   partyMaps?: Record<string,string>,
+ *   userPartyMaps?: Record<string,string>,
+ *   npcs?: Array<{id?: string, name?: string}>,
+ * }} input
+ */
+export function isNarratorNpcToken(input = {}) {
+  const actorId = String(input.actorId || "").trim();
+  if (!actorId) return false;
+  const overrides = input.npcOverrides || {};
+  if (String(overrides[actorId] || "").trim()) return true;
+  const partyMaps = input.partyMaps || {};
+  const userPartyMaps = input.userPartyMaps || {};
+  if (String(partyMaps[actorId] || userPartyMaps[actorId] || "").trim()) return false;
+  return Boolean(bestNameMatch(input.actorName, input.npcs || [], "name"));
+}
+
+/**
+ * @param {{
+ *   bound?: boolean,
+ *   campaignId?: string|null,
+ *   expiresAt?: string|Date|null,
+ *   hubConnected?: boolean,
+ *   playerLabel?: string|null,
+ *   playerMapped?: boolean,
+ *   tokenName?: string|null,
+ *   tokenNpcName?: string|null,
+ *   tokenIsNpc?: boolean,
+ *   locationName?: string|null,
+ *   isGM?: boolean,
+ *   unmappedParty?: string[],
+ *   unmappedNpcs?: string[],
+ *   nowMs?: number,
+ * }} input
+ */
+export function buildTableStatusHtml(input = {}) {
+  const lines = [];
+  if (!input.bound) {
+    lines.push("NPC Narrator is not bound.");
+    if (input.isGM) lines.push("Generate a pairing code in GM Console → Prepare → Foundry, then /narrator bind.");
+    return lines.join("<br>");
+  }
+  lines.push(`Bound to campaign <code>${escapeHtml(input.campaignId || "")}</code>.`);
+  const expiry = sessionExpiryState(input.expiresAt, input.nowMs);
+  if (expiry.known) lines.push(escapeHtml(expiry.label));
+  lines.push(input.hubConnected ? "Live channel: connected." : "Live channel: not connected on this client.");
+  if (input.playerMapped && input.playerLabel) {
+    lines.push(`You are playing <strong>${escapeHtml(input.playerLabel)}</strong>.`);
+  } else {
+    lines.push("Your character is not mapped. Open your sheet → NPC Narrator, or /narrator character.");
+  }
+  if (input.tokenName) {
+    if (input.tokenIsNpc && input.tokenNpcName) {
+      lines.push(`Target token <strong>${escapeHtml(input.tokenName)}</strong> talks as <strong>${escapeHtml(input.tokenNpcName)}</strong>.`);
+    } else if (input.tokenIsNpc) {
+      lines.push(`Target token <strong>${escapeHtml(input.tokenName)}</strong> looks like a Narrator NPC.`);
+    } else {
+      lines.push(`Target token <strong>${escapeHtml(input.tokenName)}</strong> is not a Narrator NPC.`);
+    }
+  }
+  if (input.locationName) {
+    lines.push(`Scene location: <strong>${escapeHtml(input.locationName)}</strong>.`);
+  }
+  if (input.isGM) {
+    const party = input.unmappedParty || [];
+    const npcs = input.unmappedNpcs || [];
+    if (party.length) lines.push(`Unmapped party actors on this scene: ${party.map(escapeHtml).join(", ")}.`);
+    if (npcs.length) lines.push(`Unmapped NPC tokens on this scene: ${npcs.map(escapeHtml).join(", ")}.`);
+    if (!party.length && !npcs.length) lines.push("Current scene maps look complete.");
+  }
+  return lines.join("<br>");
+}
+
+export function helpHtml(isGM) {
+  const lines = [
+    "<strong>NPC Narrator</strong>",
+    "/narrator status — bind, character, and token state",
+    "/narrator whoami — who you are playing",
+    "/narrator character — map your character",
+    "/narrator unmap — clear your character map",
+    "/narrator chat / whisper — talk to the targeted or hovered NPC",
+    "Alt+C / Alt+W — same as chat / whisper",
+  ];
+  if (isGM) {
+    lines.push("/narrator bind — pair this world");
+    lines.push("/narrator maps — current scene mapping checklist");
+  }
+  return lines.join("<br>");
+}
+
+/**
+ * @param {{recapId?: string, audience?: string, title?: string, journalName?: string}|null|undefined} payload
+ */
+export function journalNoticeCopy(payload) {
+  const recapId = String(payload?.recapId || "").trim();
+  const title = String(payload?.title || payload?.journalName || "NPC Narrator journal").trim();
+  const handout = recapId.toLowerCase().startsWith("handout:");
+  const audience = String(payload?.audience || "").trim().toLowerCase();
+  return {
+    handout,
+    audience,
+    title,
+    gmNotice: handout
+      ? `NPC Narrator handout ready: ${title}`
+      : `NPC Narrator recap ready: ${title}`,
+    playerNotice: handout
+      ? `A handout is ready: ${title}`
+      : `A session recap is ready: ${title}`,
+    pageName: handout ? "Handout" : "Recap",
+  };
+}
+
+/**
+ * @param {{audio_id?: string}|null|undefined} payload
+ * @param {string} editorBaseUrl
+ */
+export function campaignAudioUrl(payload, editorBaseUrl) {
+  const audioId = String(payload?.audio_id || "").trim();
+  const base = String(editorBaseUrl || "").replace(/\/+$/, "");
+  if (!audioId || !base) return "";
+  return `${base}/api/campaign-audio/${encodeURIComponent(audioId)}`;
+}
+
+export function shouldPlayFoundryAudio(payload, session, muted) {
+  if (muted) return false;
+  if (!shouldAcceptCampaignText(payload, session)) return false;
+  return Boolean(String(payload?.audio_id || "").trim());
+}
 
 // ---------------------------------------------------------------------------
-// Session recap → Foundry JournalEntry export (`campaignJournalExport` hub event)
+// Session recap / handout → Foundry JournalEntry export (`campaignJournalExport`)
 // ---------------------------------------------------------------------------
 
 export const JOURNAL_FLAG_SCOPE = "npc-narrator";
@@ -420,7 +677,7 @@ export function journalOwnershipDefault(audience) {
 
 function journalPageData(payload) {
   return {
-    name: JOURNAL_PAGE_NAME,
+    name: journalNoticeCopy(payload).pageName,
     type: "text",
     text: { format: JOURNAL_PAGE_FORMAT_HTML, content: payload.html },
   };
@@ -499,3 +756,4 @@ export async function applyJournalExport(payload, deps) {
   }
   return { action: "updated", journal: existing };
 }
+
