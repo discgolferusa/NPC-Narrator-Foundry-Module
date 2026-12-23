@@ -1,0 +1,36 @@
+---
+description: Foundry-related module changes must run the local Foundry integration harness
+alwaysApply: true
+---
+
+# Foundry harness required
+
+This machine has a licensed Foundry install and `NPC-Narrator-Foundry-Module`. Helper unit tests are not enough: the real Foundry client must still load this module, bind, map, chat, caption, and export journals.
+
+## When this applies
+
+Any change to Foundry pairing, sessions, `/narrator` commands, actor/scene mapping, NPC chat/whisper, SignalR captions, journal export, Foundry audio playback, or Foundry-facing editor contracts.
+
+Docs-only edits that do not change runtime behavior are exempt.
+
+## Required run
+
+```bash
+npm test
+```
+
+That suite includes helper unit tests plus Layer 1 (real Foundry + stub editor) and Layer 2 (real Foundry + local Yaml Editor). Layer 2 talks to the sibling Yaml Editor. Set `NPC_REQUIRE_FOUNDRY_HARNESS=1` to fail instead of skip when Foundry is missing.
+
+If you need only the journeys:
+
+```bash
+npm run test:foundry-harness
+```
+
+Point Layer 2 at a specific editor checkout with `NPC_YAML_EDITOR_ROOT`. Set `NPC_REQUIRE_FOUNDRY_LAYER2=1` to fail instead of skip when the editor is missing.
+
+## New Foundry behavior
+
+Add or extend a harness journey in `tests/integration/` in the same PR. Helper unit tests alone are not enough for Foundry UX or editor-contract changes.
+
+Live Foundry is still required for canvas/token right-click visuals, hosted Forge/CORS, demo-site smoke, and real TTS quality. See `docs/INTEGRATION_TESTING.md`.
