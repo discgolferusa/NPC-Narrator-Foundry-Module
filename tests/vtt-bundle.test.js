@@ -14,6 +14,7 @@ describe("isReferenceFolderName", () => {
     expect(isReferenceFolderName("SRD Monsters")).toBe(true);
     expect(isReferenceFolderName("PHB Spells")).toBe(true);
     expect(isReferenceFolderName("Rules Reference")).toBe(true);
+    expect(isReferenceFolderName("Campaign Items")).toBe(false);
     expect(isReferenceFolderName("Adventures")).toBe(false);
     expect(isReferenceFolderName("Rivers End")).toBe(false);
   });
@@ -77,6 +78,7 @@ describe("assembleVttWorldBundle", () => {
         },
       ],
       scenes: [{ id: "s1", name: "Docks", journalId: "j1", notes: "Fog" }],
+      items: [{ id: "i1", name: "Brass Key", description: "<p>Opens the private room.</p>" }],
       excludedFolderIds: ["f2"],
     });
 
@@ -85,6 +87,9 @@ describe("assembleVttWorldBundle", () => {
     expect(bundle.journals[0].pages[0].text).toBe("A riverside town.");
     expect(bundle.actors[0].on_scene).toBe(true);
     expect(bundle.meta.scene_count).toBe(1);
+    expect(bundle.items[0].name).toBe("Brass Key");
+    expect(bundle.items[0].description).toBe("Opens the private room.");
+    expect(bundle.meta.item_count).toBe(1);
     expect(bundle.meta.excluded_folder_ids).toEqual(["f2"]);
     expect(bundle.meta.char_count).toBeGreaterThan(10);
   });

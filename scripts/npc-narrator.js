@@ -2301,9 +2301,13 @@ async function openVttImportDialog() {
   const actorDocs = [...(game.actors?.contents || [])]
     .filter((a) => !a.pack)
     .map((a) => ({ id: a.id, folder: a.folder?.id || a.folder || null, pack: a.pack || null }));
+  const itemDocs = [...(game.items?.contents || [])]
+    .filter((item) => !item.pack)
+    .map((item) => ({ id: item.id, folder: item.folder?.id || item.folder || null, pack: item.pack || null }));
 
   const journalFolders = buildFolderChecklist(folders, "JournalEntry", journalDocs);
   const actorFolders = buildFolderChecklist(folders, "Actor", actorDocs);
+  const itemFolders = buildFolderChecklist(folders, "Item", itemDocs);
 
   const sceneLinkedJournalIds = new Set();
   for (const scene of game.scenes?.contents || []) {
@@ -2345,10 +2349,13 @@ async function openVttImportDialog() {
   const defaultActorCount = actorFolders
     .filter((f) => f.defaultIncluded)
     .reduce((n, f) => n + f.count, 0);
+  const defaultItemCount = itemFolders
+    .filter((f) => f.defaultIncluded)
+    .reduce((n, f) => n + f.count, 0);
 
   const content = `
     <div class="npc-narrator-dialog npc-narrator-import">
-      <p>Export <strong>world</strong> journals, actors, and scenes into NPC Narrator.
+      <p>Export <strong>world</strong> journals, actors, items, and scenes into NPC Narrator.
       Compendium packs are never included. Uncheck reference/sourcebook folders before continuing.</p>
       <div class="form-group">
         <label>Destination</label>
@@ -2369,7 +2376,11 @@ async function openVttImportDialog() {
         <label>Actor folders</label>
         <div class="npc-narrator-folder-list">${folderRows(actorFolders, "actorFolder") || "<em>No actors</em>"}</div>
       </div>
-      <p class="npc-narrator-status" id="npc-narrator-import-summary">Default selection ≈ ${defaultJournalCount} journals · ${defaultActorCount} actors (plus on-scene) · ${sceneCount} scenes</p>
+      <div class="form-group">
+        <label>Item folders</label>
+        <div class="npc-narrator-folder-list">${folderRows(itemFolders, "itemFolder") || "<em>No items</em>"}</div>
+      </div>
+      <p class="npc-narrator-status" id="npc-narrator-import-summary">Default selection ≈ ${defaultJournalCount} journals · ${defaultActorCount} actors (plus on-scene) · ${defaultItemCount} items · ${sceneCount} scenes</p>
     </div>`;
 
   const result = await dialogWait({
@@ -2400,7 +2411,10 @@ async function openVttImportDialog() {
           const actorIncluded = new Set(
             qsa('input[name="actorFolder"]:checked').map((el) => el.value)
           );
-          return { destination, campaignName, journalIncluded, actorIncluded };
+          const itemIncluded = new Set(
+            qsa('input[name="itemFolder"]:checked').map((el) => el.value)
+          );
+          return { destination, campaignName, journalIncluded, actorIncluded, itemIncluded };
         },
       },
       { action: "cancel", label: "Cancel", icon: "fas fa-times" },
@@ -2409,7 +2423,7 @@ async function openVttImportDialog() {
 
   if (!result || result === "cancel") return;
 
-  const { destination, campaignName, journalIncluded, actorIncluded } = result;
+  const { destination, campaignName, journalIncluded, actorIncluded, itemIncluded } = result;
   ui.notifications.info("NPC Narrator: building world export…");
 
   try {
@@ -2418,6 +2432,7 @@ async function openVttImportDialog() {
       campaignName,
       journalIncluded,
       actorIncluded,
+      itemIncluded,
       folderById,
       sceneLinkedJournalIds,
       actorsOnScene,
@@ -2466,6 +2481,7 @@ function harvestFoundryWorldBundle({
   campaignName,
   journalIncluded,
   actorIncluded,
+  itemIncluded,
   folderById,
   sceneLinkedJournalIds,
   actorsOnScene,
@@ -2475,6 +2491,7 @@ function harvestFoundryWorldBundle({
   for (const f of game.folders?.contents || []) {
     if (f.type === "JournalEntry" && !journalIncluded.has(f.id)) excluded.push(f.id);
     if (f.type === "Actor" && !actorIncluded.has(f.id)) excluded.push(f.id);
+    if (f.type === "Item" && itemIncluded && !itemIncluded.has(f.id)) excluded.push(f.id);
   }
 
   const journals = [];
@@ -2549,6 +2566,33 @@ function harvestFoundryWorldBundle({
     });
   }
 
+  const items = [];
+  const includedItems = itemIncluded || new Set(["__root_Item"]);
+  for (const item of game.items?.contents || []) {
+    if (item.pack) continue;
+    const folderId = item.folder?.id || item.folder || null;
+    if (!isFolderIncluded(folderId, includedItems, "Item")) continue;
+    const sys = item.system || {};
+    const descCandidates = [
+      sys.description?.value,
+      sys.description,
+      item.system?.unidentified?.description,
+    ];
+    let description = "";
+    for (const c of descCandidates) {
+      description = plainTextForImport(typeof c === "string" ? c : "");
+      if (description) break;
+    }
+    items.push({
+      id: item.id,
+      name: item.name,
+      folderId,
+      folderPath: folderPathFor(folderId, folderById),
+      type: item.type || null,
+      description,
+    });
+  }
+
   return assembleVttWorldBundle({
     worldId: game.world?.id || "",
     worldLabel: game.world?.title || game.world?.id || "",
@@ -2558,6 +2602,7 @@ function harvestFoundryWorldBundle({
     journals,
     actors,
     scenes,
+    items,
     excludedFolderIds: excluded,
   });
 }
