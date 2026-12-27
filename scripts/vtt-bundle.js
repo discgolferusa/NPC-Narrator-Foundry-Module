@@ -1,11 +1,11 @@
 /** Pure VTT world-bundle helpers for Foundry harvest (no `game` dependency). */
 
 export const REFERENCE_FOLDER_PATTERN =
-  /\b(compendium|srd|phb|dmg|mm\b|monster|monsters|reference|rules|sourcebook|sourcebooks|bestiary|items?|spells?)\b/i;
+  /\b(compendium|srd|phb|dmg|mm\b|monster|monsters|reference|rules|sourcebook|sourcebooks|bestiary|spells?)\b/i;
 
 export const DEFAULT_PER_DOC_CHARS = 8_000;
 export const DEFAULT_GLOBAL_BUDGET = 120_000;
-export const ADAPTER_VERSION = "0.3.0";
+export const ADAPTER_VERSION = "0.4.0";
 
 /**
  * @param {string|null|undefined} folderName
@@ -109,6 +109,7 @@ export function shouldIncludeActor(actor, includedFolderIds) {
  * @param {object[]} opts.journals
  * @param {object[]} opts.actors
  * @param {object[]} opts.scenes
+ * @param {object[]} [opts.items]
  * @param {string[]} [opts.excludedFolderIds]
  * @param {number} [opts.globalBudget]
  * @param {number} [opts.perDocChars]
@@ -183,6 +184,25 @@ export function assembleVttWorldBundle(opts) {
     });
   }
 
+  const items = [];
+  for (const item of opts.items || []) {
+    let description = plainTextForImport(item.description, perDoc);
+    if (!description && !item.name) continue;
+    if (used + description.length > globalBudget) {
+      warnings.push("Global character budget reached; remaining items were skipped.");
+      break;
+    }
+    used += description.length;
+    items.push({
+      id: item.id,
+      name: item.name || item.id,
+      folder_id: item.folderId || null,
+      folder_path: item.folderPath || "",
+      type: item.type || null,
+      description,
+    });
+  }
+
   return {
     schema_version: 1,
     provider: "foundry",
@@ -196,11 +216,13 @@ export function assembleVttWorldBundle(opts) {
     journals,
     actors,
     scenes,
+    items,
     meta: {
       excluded_folder_ids: opts.excludedFolderIds || [],
       journal_count: journals.length,
       actor_count: actors.length,
       scene_count: scenes.length,
+      item_count: items.length,
       char_count: used,
       warnings,
     },
