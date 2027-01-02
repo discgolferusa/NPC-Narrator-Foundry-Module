@@ -994,6 +994,7 @@ async function sendNpcTurn({ text, npcId, visibility }) {
     throw new Error("Could not match this token to an NPC. Ask the GM to set an NPC override.");
   }
 
+  ui.notifications.info("NPC Narrator: sending…");
   const access = await apiFetch(`/api/foundry/scene/access?player_id=${encodeURIComponent(playerId)}`);
   if (access.response.ok && access.data && access.data.allowed === false) {
     throw new Error(userFacingFoundryError(403, { error: "off_scene", ...access.data }));

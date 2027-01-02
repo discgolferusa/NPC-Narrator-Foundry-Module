@@ -111,6 +111,9 @@ describe("package-module (functional)", () => {
     expect(hubClient).toContain('method: "DELETE"');
     expect(hubClient).toContain("/api/foundry/sessions");
     expect(hubClient).toContain("forceDisconnect");
+    expect(hubClient).toContain('ui.notifications.info("NPC Narrator: sending…")');
+    expect(hubClient.indexOf('ui.notifications.info("NPC Narrator: sending…")'))
+      .toBeLessThan(hubClient.indexOf("/api/foundry/scene/access"));
     expect(hubClient).toContain("10000");
     // Clear local session, then DELETE, then stopHub — blocks reconnect and flips presence.
     const unbindStart = hubClient.indexOf("async function unbindSession");
